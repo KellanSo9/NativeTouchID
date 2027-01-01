@@ -102,6 +102,15 @@ static void normalizeThirds(const std::vector<uint16_t> &diff16, std::vector<uin
     }
 }
 
+static uint32_t frameMean16(const std::vector<uint16_t> &frame) {
+    if (frame.empty())
+        return 0;
+    uint64_t sum = 0;
+    for (uint16_t px : frame)
+        sum += px;
+    return static_cast<uint32_t>(sum / frame.size());
+}
+
 static uint32_t frameDiffMean(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
     if (a.empty() || a.size() != b.size())
         return 0;
@@ -294,6 +303,9 @@ bool NTIDElanUSBSensor::frameHasTouch(const std::vector<uint16_t> &frame, uint32
 bool NTIDElanUSBSensor::captureBackground(std::string *errorOut) {
     if ((quirks_ & kQuirkPressPolling) != 0U) {
         const size_t pixelCount = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+        const bool hadCleanBg = (background_.size() == pixelCount);
+        const uint32_t oldBgMean = hadCleanBg ? frameMean16(background_) : 0U;
+
         std::vector<uint64_t> sum(pixelCount, 0);
         std::vector<uint16_t> frame;
         for (uint32_t i = 0; i < kPressBgFrames; i++) {
@@ -306,15 +318,22 @@ bool NTIDElanUSBSensor::captureBackground(std::string *errorOut) {
             if (i + 1U < kPressBgFrames)
                 usleep(5000U);
         }
-        background_.resize(pixelCount);
-        uint64_t bgTotal = 0;
-        for (size_t j = 0; j < pixelCount; j++) {
-            background_[j] = static_cast<uint16_t>(sum[j] / kPressBgFrames);
-            bgTotal += background_[j];
+        std::vector<uint16_t> cand(pixelCount, 0);
+        for (size_t j = 0; j < pixelCount; j++)
+            cand[j] = static_cast<uint16_t>(sum[j] / kPressBgFrames);
+        const uint32_t candMean = frameMean16(cand);
+
+        // Guard against calibrating while a finger is resting on a power-button sensor
+        // (e.g. during post-wake re-init right after unlocking).
+        if (hadCleanBg && (frameHasTouch(cand, kPressTouchLiftPct) || candMean > oldBgMean + 350U)) {
+            logMsg("touch detected during background calibration (candMean=%u vs bgMean=%u); preserving previous background",
+                   candMean,
+                   oldBgMean);
+            return true;
         }
-        logMsg("press-polling background calibrated (%u frames, bgMean=%u)",
-               kPressBgFrames,
-               pixelCount ? static_cast<uint32_t>(bgTotal / pixelCount) : 0U);
+
+        background_ = std::move(cand);
+        logMsg("press-polling background calibrated (%u frames, bgMean=%u)", kPressBgFrames, candMean);
         return true;
     }
 
@@ -462,6 +481,9 @@ bool NTIDElanUSBSensor::waitForFingerDown(uint64_t opId, bool &recalibrateNeeded
 
     if ((quirks_ & kQuirkPressPolling) != 0U) {
         std::vector<uint16_t> probe16;
+        std::vector<uint32_t> healSum;
+        uint32_t healCount = 0;
+        uint32_t bgMean = frameMean16(background_);
         while (!stopWorker_.load() && !sleepRequested_.load() && activeOpId_.load() == opId) {
             std::string err;
             if (!readRawFrame(probe16, &err)) {
@@ -471,6 +493,32 @@ bool NTIDElanUSBSensor::waitForFingerDown(uint64_t opId, bool &recalibrateNeeded
             }
             if (frameHasTouch(probe16, kPressTouchDownPct))
                 return true;
+
+            // Self-heal if initial calibration happened while a finger was touching the sensor:
+            // touching always raises pixel values on ELAN capacitive sensors, so sustained lower
+            // empty frames indicate a cleaner baseline.
+            if (probe16.size() == background_.size() && !probe16.empty() &&
+                !frameHasTouch(probe16, kPressTouchLiftPct)) {
+                uint32_t probeMean = frameMean16(probe16);
+                if (probeMean + 300U < bgMean) {
+                    if (healCount == 0)
+                        healSum.assign(probe16.size(), 0);
+                    for (size_t i = 0; i < probe16.size(); i++)
+                        healSum[i] += probe16[i];
+                    if (++healCount >= 3U) {
+                        for (size_t i = 0; i < background_.size(); i++)
+                            background_[i] = static_cast<uint16_t>(healSum[i] / healCount);
+                        uint32_t newMean = frameMean16(background_);
+                        logMsg("press-polling background self-healed (bgMean %u -> %u)", bgMean, newMean);
+                        bgMean = newMean;
+                        healCount = 0;
+                    }
+                } else {
+                    healCount = 0;
+                }
+            } else {
+                healCount = 0;
+            }
             usleep(kPressPollIntervalUs);
         }
         return false;
