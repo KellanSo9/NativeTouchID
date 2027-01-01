@@ -726,7 +726,8 @@ void NTIDElanUSBSensor::cancelOperation(uint64_t opId) {
     if (opId == 0 || activeOpId_.load() == opId) {
         activeOpId_.store(0);
         activeMode_.store(OpMode::Idle);
-        usb_.abortTransfers();
+        if ((quirks_ & kQuirkPressPolling) == 0U)
+            usb_.abortTransfers();
         opCv_.notify_all();
     }
 }
